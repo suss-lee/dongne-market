@@ -218,3 +218,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 환경변수(비밀 키) 제외
+.env
+backend/.env
+
+# 파이썬 캐시 및 가상환경 제외
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# OS/에디터 임시 파일 제외
+.DS_Store
+.vscode/
