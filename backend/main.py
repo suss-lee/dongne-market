@@ -5,6 +5,7 @@ import logging
 import os
 import secrets
 import time
+import httpx
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -23,6 +24,8 @@ load_dotenv(Path(__file__).with_name(".env"))
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 CHAT_SESSION_SECRET = os.getenv("CHAT_SESSION_SECRET") or secrets.token_hex(32)
+KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY", "").strip()
+KAKAO_JS_KEY = os.getenv("KAKAO_JS_KEY", "").strip()
 logger = logging.getLogger(__name__)
 
 if not SUPABASE_URL or not SUPABASE_KEY:
@@ -52,7 +55,9 @@ def serve_frontend():
             detail=f"index.html 파일을 찾을 수 없습니다. 경로 확인: {os.path.abspath(frontend_path)}",
         )
     html = Path(frontend_path).read_text(encoding="utf-8")
-    return HTMLResponse(html.replace('content="static-preview"', 'content="fastapi"', 1))
+    html = html.replace('content="static-preview"', 'content="fastapi"', 1)
+    html = html.replace('content="__KAKAO_JS_KEY__"', f'content="{KAKAO_JS_KEY}"', 1)
+    return HTMLResponse(html)
 
 
 # ==========================================
@@ -233,6 +238,9 @@ class LoginRequest(BaseModel):
     phone_num: str = Field(..., example="010-1234-5678")
     password: str = Field(..., example="1234")
 
+class LocateNeighborhoodRequest(BaseModel):
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
 
 class VerifyNeighborhoodRequest(BaseModel):
     user_id: int
@@ -396,6 +404,99 @@ def get_neighborhoods():
     res = supabase.table("neighborhood").select("*").order("neighborhood_id").execute()
     return res.data
 
+@app.post("/api/neighborhoods/locate", tags=["동네인증"])
+def locate_neighborhood(req: LocateNeighborhoodRequest):
+    if not KAKAO_REST_API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="서버에 KAKAO_REST_API_KEY가 설정되어 있지 않습니다.",
+        )
+
+    try:
+        response = httpx.get(
+            "https://dapi.kakao.com/v2/local/geo/coord2regioncode.json",
+            headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
+            params={"x": req.lng, "y": req.lat},
+            timeout=8.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except httpx.HTTPStatusError as exc:
+        logger.exception("Kakao coord2regioncode HTTP error")
+        raise HTTPException(
+            status_code=502,
+            detail=f"카카오 위치 조회에 실패했습니다. (HTTP {exc.response.status_code})",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Kakao coord2regioncode request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="카카오 위치 API 서버와 통신할 수 없습니다.",
+        ) from exc
+
+    documents = data.get("documents") or []
+    if not documents:
+        raise HTTPException(
+            status_code=404,
+            detail="해당 좌표의 대한민국 행정구역 정보를 찾을 수 없습니다.",
+        )
+
+    # 행정동(H) 우선, 없으면 첫 번째 결과 사용
+    doc = next((d for d in documents if d.get("region_type") == "H"), documents[0])
+    r1 = (doc.get("region_1depth_name") or "").strip()
+    r2 = (doc.get("region_2depth_name") or "").strip()
+    r3 = (doc.get("region_3depth_name") or "").strip()
+
+    dong_name = r3 or r2 or (doc.get("address_name") or "").strip()
+    region_info = (doc.get("address_name") or " ".join(filter(None, [r1, r2, r3]))).strip()
+
+    if not dong_name:
+        raise HTTPException(status_code=404, detail="동네 이름을 확인할 수 없습니다.")
+
+    # 기존 동네(예: '전남 순천시 연향동' vs '전라남도 순천시 연향동') 중복 생성 방지
+    existing = (
+        supabase.table("neighborhood")
+        .select("*")
+        .eq("neighborhood_name", dong_name)
+        .execute()
+        .data
+    )
+    matched = None
+    if existing:
+        if r2:
+            matched = next((row for row in existing if r2 in (row.get("region_info") or "")), None)
+        elif existing:
+            matched = existing[0]
+
+    if matched:
+        neighborhood = matched
+    else:
+        try:
+            inserted = (
+                supabase.table("neighborhood")
+                .insert(
+                    {
+                        "neighborhood_name": dong_name,
+                        "region_info": region_info,
+                    }
+                )
+                .execute()
+                .data
+            )
+            neighborhood = inserted[0]
+        except APIError:
+            if existing:
+                neighborhood = existing[0]
+            else:
+                raise
+
+    return {
+        "message": f"{neighborhood['neighborhood_name']} 위치가 확인되었습니다.",
+        "neighborhood": neighborhood,
+        "lat": req.lat,
+        "lng": req.lng,
+        "address_name": region_info,
+    }
 
 @app.post("/api/verify-neighborhood", tags=["동네인증"])
 def verify_neighborhood(req: VerifyNeighborhoodRequest):
