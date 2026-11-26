@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="dongne-api" content="static-preview" />
+  <meta name="kakao-js-key" content="__KAKAO_JS_KEY__" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>동네마켓 - 가까운 이웃과 가벼운 거래</title>
 
@@ -183,6 +184,41 @@
       : "ws://127.0.0.1:8000";
 
     let USE_MOCK = !IS_SERVED_FROM_BACKEND && !IS_LOCAL;
+
+    const KAKAO_JS_KEY = (
+      document.querySelector('meta[name="kakao-js-key"]')?.content || ""
+    ).replace("__KAKAO_JS_KEY__", "").trim();
+
+    let kakaoSdkPromise = null;
+    function loadKakaoMapSdk() {
+      if (!KAKAO_JS_KEY) {
+        return Promise.reject(new Error("카카오 JavaScript 키가 설정되지 않았어요."));
+      }
+      if (window.kakao && window.kakao.maps && window.kakao.maps.LatLng) {
+        return Promise.resolve(window.kakao);
+      }
+      if (kakaoSdkPromise) return kakaoSdkPromise;
+
+      kakaoSdkPromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${encodeURIComponent(KAKAO_JS_KEY)}&libraries=services&autoload=false`;
+        script.async = true;
+        script.onload = () => {
+          if (window.kakao && window.kakao.maps) {
+            window.kakao.maps.load(() => resolve(window.kakao));
+          } else {
+            kakaoSdkPromise = null;
+            reject(new Error("카카오맵 SDK 초기화에 실패했어요."));
+          }
+        };
+        script.onerror = () => {
+          kakaoSdkPromise = null;
+          reject(new Error("카카오맵을 불러오지 못했어요. 도메인 등록과 카카오맵 ON 설정을 확인해 주세요."));
+        };
+        document.head.appendChild(script);
+      });
+      return kakaoSdkPromise;
+    }
 
     const SESSION_KEY = "dongne_user";
     const DRAFT_KEY = "dongne_post_draft_v2";
@@ -584,6 +620,24 @@
           return apiFetch("/api/neighborhoods");
         }
         return [...mockDB.neighborhoods];
+      },
+
+// 4-1. POST /api/neighborhoods/locate
+      async locateNeighborhood({ lat, lng }) {
+        if (!USE_MOCK) {
+          return apiFetch("/api/neighborhoods/locate", {
+            method: "POST",
+            body: JSON.stringify({ lat, lng }),
+          });
+        }
+        const nb = mockDB.neighborhoods[0];
+        return {
+          message: `${nb.neighborhood_name} 위치가 확인되었습니다.`,
+          neighborhood: nb,
+          lat,
+          lng,
+          address_name: nb.region_info,
+        };
       },
 
       // 5. POST /api/verify-neighborhood
@@ -1208,7 +1262,7 @@
     }
 
     function renderModePill(clickable = false) {
-      const label = USE_MOCK ? "데모 모드" : "실서버 연동 (127.0.0.1:8000)";
+      const label = USE_MOCK ? "데모 모드" : (IS_LOCAL ? "실서버 연동 (로컬)" : "실서버 연동");
       const dotColor = USE_MOCK ? "bg-[#D97706]" : "bg-primary";
       const cls = clickable
         ? "cursor-pointer hover:border-primary active:scale-95 transition-all"
@@ -1790,191 +1844,325 @@
           state.currentUser?.neighborhood_id || state.neighborhoods[0].neighborhood_id;
       }
 
-      const drawVerifyView = () => {
-        const selected =
-          state.neighborhoods.find((n) => n.neighborhood_id === state.selectedNeighborhoodId) ||
-          state.neighborhoods[0];
-        const canGoBack = Boolean(state.currentUser?.is_verified);
+      const getSelected = () =>
+        state.neighborhoods.find((n) => n.neighborhood_id === state.selectedNeighborhoodId) ||
+        state.neighborhoods[0];
 
-        root.innerHTML = `
-          <div class="flex-1 flex flex-col min-h-0 bg-white">
-            <header class="flex-none h-[56px] px-4 flex items-center gap-2.5">
+      const canGoBack = Boolean(state.currentUser?.is_verified);
+      let kakaoMap = null;
+      let kakaoMarker = null;
+      let kakaoCircle = null;
+      let kakaoGeocoder = null;
+      let isLocating = false;
+
+      const selectedInit = getSelected();
+
+      root.innerHTML = `
+        <div class="flex-1 flex flex-col min-h-0 bg-white">
+          <header class="flex-none h-[56px] px-4 flex items-center gap-2.5">
+            <button
+              type="button"
+              id="verify-back-btn"
+              aria-label="뒤로가기"
+              class="p-1.5 -ml-1.5 rounded-[10px] hover:bg-surface-muted text-ink"
+            >
+              <svg class="w-[22px] h-[22px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M15 18l-6-6 6-6"/>
+              </svg>
+            </button>
+            <h2 class="text-[19px] font-bold text-ink leading-[27.55px]">동네 인증</h2>
+          </header>
+
+          <div class="flex-1 overflow-y-auto px-[18px] pt-2 pb-6 flex flex-col">
+            <div class="px-1">
+              <h1 id="verify-headline" class="text-[25px] font-bold text-ink leading-[36.25px]">
+                지금 계신 곳이<br />${escapeHtml(withSubjectParticle(selectedInit.neighborhood_name))} 맞나요?
+              </h1>
+              <p class="mt-2.5 text-[14px] text-muted leading-[20.3px]">
+                현재 위치(GPS)를 찾거나 지도를 눌러 동네를 선택해요.
+              </p>
+            </div>
+
+            <!-- Real Kakao Map Container (with SVG Fallback) -->
+            <div class="mt-5 h-[248px] rounded-[22px] border border-border bg-surface-muted overflow-hidden relative flex-none">
+              <div id="kakao-map-box" class="w-full h-full hidden"></div>
+
+              <svg id="verify-svg-fallback" viewBox="0 0 354 268" class="w-full h-full" xmlns="http://www.w3.org/2000/svg">
+                <rect width="354" height="268" fill="#EFF4F1"/>
+                <rect x="14" y="14" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="124" y="14" width="106" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="242" y="14" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="14" y="98" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="124" y="98" width="106" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="242" y="98" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="14" y="182" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="124" y="182" width="106" height="72" rx="14" fill="#FFFFFF"/>
+                <rect x="242" y="182" width="98" height="72" rx="14" fill="#FFFFFF"/>
+                <path d="M-8 224 L362 46" stroke="#C7E3D4" stroke-width="14" stroke-linecap="round"/>
+                <polygon points="64,38 258,34 298,148 232,236 72,218 36,118" fill="#1D7B58" fill-opacity="0.07" stroke="#1D7B58" stroke-width="2.2" stroke-dasharray="6 6"/>
+                <circle cx="177" cy="136" r="36" fill="#1D7B58" fill-opacity="0.22" class="gps-pulse"/>
+                <circle cx="177" cy="136" r="13" fill="#FFFFFF"/>
+                <circle cx="177" cy="136" r="8.5" fill="#1D7B58"/>
+              </svg>
+
+              <!-- Top-Right GPS Detect Button -->
               <button
                 type="button"
-                id="verify-back-btn"
-                aria-label="뒤로가기"
-                class="p-1.5 -ml-1.5 rounded-[10px] hover:bg-surface-muted text-ink"
+                id="gps-cycle-btn"
+                title="현재 위치 찾기"
+                aria-label="현재 위치 찾기"
+                class="absolute top-3 right-3 z-10 w-10 h-10 rounded-full bg-white border border-border shadow-md flex items-center justify-center text-ink hover:text-primary hover:border-primary active:scale-95 transition-all"
               >
-                <svg class="w-[22px] h-[22px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M15 18l-6-6 6-6"/>
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3"/>
+                  <path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>
+                  <circle cx="12" cy="12" r="7"/>
                 </svg>
               </button>
-              <h2 class="text-[19px] font-bold text-ink leading-[27.55px]">동네 인증</h2>
-            </header>
 
-            <div class="flex-1 overflow-y-auto px-[18px] pt-2 pb-6 flex flex-col">
-              <div class="px-1">
-                <h1 class="text-[25px] font-bold text-ink leading-[36.25px]">
-                  지금 계신 곳이<br />${escapeHtml(withSubjectParticle(selected.neighborhood_name))} 맞나요?
-                </h1>
-                <p class="mt-2.5 text-[14px] text-muted leading-[20.3px]">
-                  현재 위치로 우리 동네 이웃임을 확인해요.
-                </p>
-              </div>
+              <!-- Bottom-Left Current Location Pill -->
+              <button
+                type="button"
+                id="gps-detect-pill"
+                class="absolute bottom-3 left-3 z-10 h-[34px] px-3.5 rounded-full bg-ink/90 hover:bg-primary text-white text-[12px] font-bold shadow-md flex items-center gap-1.5 transition-colors disabled:opacity-60"
+              >
+                <span>📍</span>
+                <span id="gps-detect-label">내 위치(GPS) 찾기</span>
+              </button>
+            </div>
 
-              <!-- Styled SVG Neighborhood Boundary Map -->
-              <div class="mt-5 h-[248px] rounded-[22px] border border-border bg-surface-muted overflow-hidden relative flex-none">
-                <svg viewBox="0 0 354 268" class="w-full h-full" xmlns="http://www.w3.org/2000/svg">
-                  <rect width="354" height="268" fill="#EFF4F1"/>
-                  <rect x="14" y="14" width="98" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="124" y="14" width="106" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="242" y="14" width="98" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="14" y="98" width="98" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="124" y="98" width="106" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="242" y="98" width="98" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="14" y="182" width="98" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="124" y="182" width="106" height="72" rx="14" fill="#FFFFFF"/>
-                  <rect x="242" y="182" width="98" height="72" rx="14" fill="#FFFFFF"/>
+            <!-- Clickable Neighborhood Selector Chips -->
+            <div id="verify-nb-chips" class="mt-3.5 flex items-center gap-2 overflow-x-auto no-scrollbar"></div>
 
-                  <!-- Green avenue line -->
-                  <path d="M-8 224 L362 46" stroke="#C7E3D4" stroke-width="14" stroke-linecap="round"/>
-
-                  <!-- Dashed Green Polygon -->
-                  <polygon
-                    points="64,38 258,34 298,148 232,236 72,218 36,118"
-                    fill="#1D7B58"
-                    fill-opacity="0.07"
-                    stroke="#1D7B58"
-                    stroke-width="2.2"
-                    stroke-dasharray="6 6"
-                  />
-
-                  <!-- Center Pin + Pulse -->
-                  <circle cx="177" cy="136" r="36" fill="#1D7B58" fill-opacity="0.22" class="gps-pulse"/>
-                  <circle cx="177" cy="136" r="13" fill="#FFFFFF"/>
-                  <circle cx="177" cy="136" r="8.5" fill="#1D7B58"/>
-
-                  <!-- "현재 위치" pill -->
-                  <rect x="127" y="76" width="100" height="30" rx="15" fill="#18231E"/>
-                  <text x="177" y="95" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700" font-family="Noto Sans KR, sans-serif">현재 위치</text>
-
-                  <!-- Bottom-right boundary label -->
-                  <text x="334" y="250" text-anchor="end" fill="#637168" font-size="11" font-weight="500" font-family="Noto Sans KR, sans-serif">
-                    ${escapeHtml(selected.neighborhood_name)} 경계
-                  </text>
+            <!-- Light Green Verification Summary Card -->
+            <div class="mt-4 p-4 rounded-[18px] bg-primary-soft flex items-center gap-3.5">
+              <div class="w-10 h-10 rounded-full bg-primary text-white flex items-center justify-center flex-none">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 6L9 17l-5-5"/>
                 </svg>
-
-                <!-- Top-Right GPS Cycle Button -->
-                <button
-                  type="button"
-                  id="gps-cycle-btn"
-                  title="현재 위치 재탐색"
-                  aria-label="현재 위치 재탐색"
-                  class="absolute top-3 right-3 w-10 h-10 rounded-full bg-white border border-border shadow-sm flex items-center justify-center text-ink hover:text-primary hover:border-primary active:scale-95 transition-all"
-                >
-                  <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="3"/>
-                    <path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>
-                    <circle cx="12" cy="12" r="7"/>
-                  </svg>
-                </button>
               </div>
-
-              <!-- Clickable Neighborhood Selector Chips -->
-              <div class="mt-3.5 flex items-center gap-2 overflow-x-auto no-scrollbar">
-                ${state.neighborhoods
-                  .map((nb) => {
-                    const active = nb.neighborhood_id === selected.neighborhood_id;
-                    return `
-                      <button
-                        type="button"
-                        data-pick-nb="${nb.neighborhood_id}"
-                        class="flex-none h-[34px] px-3.5 rounded-full text-[12px] transition-all ${
-                          active
-                            ? "bg-primary text-white font-bold"
-                            : "bg-surface-muted text-ink font-normal hover:bg-primary-soft hover:text-primary"
-                        }"
-                      >${escapeHtml(nb.neighborhood_name)}</button>
-                    `;
-                  })
-                  .join("")}
-              </div>
-
-              <!-- Light Green Verification Summary Card -->
-              <div class="mt-4 p-4 rounded-[18px] bg-primary-soft flex items-center gap-3.5">
-                <div class="w-10 h-10 rounded-full bg-primary text-white flex items-center justify-center flex-none">
-                  <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M20 6L9 17l-5-5"/>
-                  </svg>
-                </div>
-                <div class="flex flex-col">
-                  <span class="text-[16px] font-bold text-ink leading-[23.2px]">${escapeHtml(selected.region_info)}</span>
-                  <span class="text-[13px] text-primary leading-[18.85px] mt-0.5">현재 위치가 ${escapeHtml(selected.neighborhood_name)} 안에 있어요.</span>
-                </div>
-              </div>
-
-              <div class="mt-auto pt-7 flex flex-col gap-3">
-                <p class="text-center text-[12px] text-muted leading-[17.4px]">정확한 위치는 이웃에게 공개되지 않아요.</p>
-                <button
-                  type="button"
-                  id="verify-submit-btn"
-                  class="w-full h-[52px] rounded-[14px] bg-primary hover:bg-primary-hover active:scale-[0.99] text-white text-[16px] font-bold transition-all disabled:opacity-60"
-                >
-                  ${escapeHtml(withDirectionParticle(selected.neighborhood_name))} 인증하기
-                </button>
+              <div class="flex flex-col min-w-0">
+                <span id="verify-region-info" class="text-[16px] font-bold text-ink leading-[23.2px] truncate">${escapeHtml(selectedInit.region_info)}</span>
+                <span id="verify-dong-desc" class="text-[13px] text-primary leading-[18.85px] mt-0.5">선택한 위치가 ${escapeHtml(selectedInit.neighborhood_name)} 안에 있어요.</span>
               </div>
             </div>
-          </div>
-        `;
 
-        document.getElementById("verify-back-btn").addEventListener("click", () => {
-          if (canGoBack) {
-            navigate(state.prevScreen === "verify" ? "home" : state.prevScreen);
-          } else {
-            navigate("auth");
+            <div class="mt-auto pt-7 flex flex-col gap-3">
+              <p class="text-center text-[12px] text-muted leading-[17.4px]">정확한 위치는 이웃에게 공개되지 않아요.</p>
+              <button
+                type="button"
+                id="verify-submit-btn"
+                class="w-full h-[52px] rounded-[14px] bg-primary hover:bg-primary-hover active:scale-[0.99] text-white text-[16px] font-bold transition-all disabled:opacity-60"
+              >
+                ${escapeHtml(withDirectionParticle(selectedInit.neighborhood_name))} 인증하기
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const moveMapToCoords = (lat, lng) => {
+        if (!kakaoMap || !window.kakao?.maps) return;
+        const pos = new window.kakao.maps.LatLng(lat, lng);
+        kakaoMap.panTo(pos);
+        kakaoMarker.setPosition(pos);
+        kakaoCircle.setPosition(pos);
+      };
+
+      const moveMapToAddress = (address) => {
+        if (!kakaoGeocoder || !address || !window.kakao?.maps?.services) return;
+        kakaoGeocoder.addressSearch(address, (result, status) => {
+          if (status === window.kakao.maps.services.Status.OK && result[0]) {
+            moveMapToCoords(Number(result[0].y), Number(result[0].x));
           }
         });
+      };
 
-        document.getElementById("gps-cycle-btn").addEventListener("click", () => {
+      const updateVerifyUI = () => {
+        const selected = getSelected();
+        const headline = document.getElementById("verify-headline");
+        const regionEl = document.getElementById("verify-region-info");
+        const descEl = document.getElementById("verify-dong-desc");
+        const submitBtn = document.getElementById("verify-submit-btn");
+        const chipsBox = document.getElementById("verify-nb-chips");
+        if (!headline || !chipsBox) return;
+
+        headline.innerHTML = `지금 계신 곳이<br />${escapeHtml(withSubjectParticle(selected.neighborhood_name))} 맞나요?`;
+        regionEl.textContent = selected.region_info;
+        descEl.textContent = `선택한 위치가 ${selected.neighborhood_name} 안에 있어요.`;
+        submitBtn.textContent = `${withDirectionParticle(selected.neighborhood_name)} 인증하기`;
+
+        chipsBox.innerHTML = state.neighborhoods
+          .map((nb) => {
+            const active = nb.neighborhood_id === selected.neighborhood_id;
+            return `
+              <button
+                type="button"
+                data-pick-nb="${nb.neighborhood_id}"
+                class="flex-none h-[34px] px-3.5 rounded-full text-[12px] transition-all ${
+                  active
+                    ? "bg-primary text-white font-bold"
+                    : "bg-surface-muted text-ink font-normal hover:bg-primary-soft hover:text-primary"
+                }"
+              >${escapeHtml(nb.neighborhood_name)}</button>
+            `;
+          })
+          .join("");
+
+        chipsBox.querySelectorAll("[data-pick-nb]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.selectedNeighborhoodId = Number(btn.dataset.pickNb);
+            updateVerifyUI();
+            moveMapToAddress(getSelected().region_info);
+          });
+        });
+      };
+
+      const locateAtCoords = async (lat, lng) => {
+        if (isLocating) return;
+        isLocating = true;
+        const pillBtn = document.getElementById("gps-detect-pill");
+        const pillLabel = document.getElementById("gps-detect-label");
+        if (pillBtn) pillBtn.disabled = true;
+        if (pillLabel) pillLabel.textContent = "동네 확인 중...";
+
+        moveMapToCoords(lat, lng);
+        try {
+          const res = await api.locateNeighborhood({ lat, lng });
+          const nb = res.neighborhood;
+          if (!state.neighborhoods.some((n) => n.neighborhood_id === nb.neighborhood_id)) {
+            state.neighborhoods.push(nb);
+          }
+          state.selectedNeighborhoodId = nb.neighborhood_id;
+          updateVerifyUI();
+          showToast(`'${nb.region_info}' 위치로 확인되었어요.`);
+        } catch (err) {
+          showToast(err.message || "위치에서 동네를 확인하지 못했어요.", "error");
+        } finally {
+          isLocating = false;
+          if (pillBtn) pillBtn.disabled = false;
+          if (pillLabel) pillLabel.textContent = "내 위치(GPS) 찾기";
+        }
+      };
+
+      const detectMyGpsLocation = () => {
+        if (USE_MOCK) {
+          const selected = getSelected();
           const curIdx = state.neighborhoods.findIndex(
             (n) => n.neighborhood_id === selected.neighborhood_id
           );
           const next = state.neighborhoods[(curIdx + 1) % state.neighborhoods.length];
           state.selectedNeighborhoodId = next.neighborhood_id;
-          showToast(`현재 위치가 '${next.region_info}'(으)로 탐색되었어요.`);
-          drawVerifyView();
-        });
+          updateVerifyUI();
+          showToast(`데모 위치가 '${next.region_info}'(으)로 탐색되었어요.`);
+          return;
+        }
+        if (!navigator.geolocation) {
+          showToast("이 브라우저는 GPS를 지원하지 않아요. 지도를 직접 클릭해 주세요.", "error");
+          return;
+        }
+        const pillBtn = document.getElementById("gps-detect-pill");
+        const pillLabel = document.getElementById("gps-detect-label");
+        if (pillBtn) pillBtn.disabled = true;
+        if (pillLabel) pillLabel.textContent = "GPS 탐색 중...";
 
-        root.querySelectorAll("[data-pick-nb]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            state.selectedNeighborhoodId = Number(btn.dataset.pickNb);
-            drawVerifyView();
-          });
-        });
-
-        document.getElementById("verify-submit-btn").addEventListener("click", async () => {
-          const btn = document.getElementById("verify-submit-btn");
-          btn.disabled = true;
-          btn.textContent = "인증 중...";
-          try {
-            const res = await api.verifyNeighborhood({
-              user_id: state.currentUser.user_id,
-              neighborhood_id: selected.neighborhood_id,
-            });
-            state.currentUser = { ...res.user, chat_session: state.currentUser.chat_session };
-            saveSessionUser(state.currentUser);
-            state.homeFilter.scope = "mine";
-            showToast(res.message || `${selected.neighborhood_name} 동네 인증 완료!`);
-            navigate("home");
-          } catch (err) {
-            showToast(err.message, "error");
-            btn.disabled = false;
-            btn.textContent = `${withDirectionParticle(selected.neighborhood_name)} 인증하기`;
-          }
-        });
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (pillBtn) pillBtn.disabled = false;
+            locateAtCoords(pos.coords.latitude, pos.coords.longitude);
+          },
+          (err) => {
+            if (pillBtn) pillBtn.disabled = false;
+            if (pillLabel) pillLabel.textContent = "내 위치(GPS) 찾기";
+            const msg =
+              err.code === 1
+                ? "위치 권한을 허용해 주세요. 지도를 직접 클릭해서 선택할 수도 있어요."
+                : "현재 위치를 찾지 못했어요. 지도를 클릭하거나 아래 동네를 선택해 주세요.";
+            showToast(msg, "error");
+          },
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+        );
       };
 
-      drawVerifyView();
+      document.getElementById("verify-back-btn").addEventListener("click", () => {
+        if (canGoBack) {
+          navigate(state.prevScreen === "verify" ? "home" : state.prevScreen);
+        } else {
+          navigate("auth");
+        }
+      });
+
+      document.getElementById("gps-cycle-btn").addEventListener("click", detectMyGpsLocation);
+      document.getElementById("gps-detect-pill").addEventListener("click", detectMyGpsLocation);
+
+      document.getElementById("verify-submit-btn").addEventListener("click", async () => {
+        const selected = getSelected();
+        const btn = document.getElementById("verify-submit-btn");
+        btn.disabled = true;
+        btn.textContent = "인증 중...";
+        try {
+          const res = await api.verifyNeighborhood({
+            user_id: state.currentUser.user_id,
+            neighborhood_id: selected.neighborhood_id,
+          });
+          state.currentUser = { ...res.user, chat_session: state.currentUser.chat_session };
+          saveSessionUser(state.currentUser);
+          state.homeFilter.scope = "mine";
+          showToast(res.message || `${selected.neighborhood_name} 동네 인증 완료!`);
+          navigate("home");
+        } catch (err) {
+          showToast(err.message, "error");
+          btn.disabled = false;
+          btn.textContent = `${withDirectionParticle(selected.neighborhood_name)} 인증하기`;
+        }
+      });
+
+      updateVerifyUI();
+
+      // Mount Real Kakao Map
+      if (!USE_MOCK && KAKAO_JS_KEY) {
+        try {
+          const kakao = await loadKakaoMapSdk();
+          const mapBox = document.getElementById("kakao-map-box");
+          const fallbackSvg = document.getElementById("verify-svg-fallback");
+          if (!mapBox || !mapBox.isConnected) return;
+
+          fallbackSvg?.classList.add("hidden");
+          mapBox.classList.remove("hidden");
+
+          const defaultPos = new kakao.maps.LatLng(34.9506, 127.5173);
+          kakaoMap = new kakao.maps.Map(mapBox, {
+            center: defaultPos,
+            level: 4,
+          });
+          kakaoMarker = new kakao.maps.Marker({
+            position: defaultPos,
+            map: kakaoMap,
+          });
+          kakaoCircle = new kakao.maps.Circle({
+            center: defaultPos,
+            radius: 350,
+            strokeWeight: 2,
+            strokeColor: "#1D7B58",
+            strokeOpacity: 0.8,
+            strokeStyle: "dashed",
+            fillColor: "#1D7B58",
+            fillOpacity: 0.12,
+            map: kakaoMap,
+          });
+          kakaoGeocoder = new kakao.maps.services.Geocoder();
+
+          // 지도를 클릭하면 해당 좌표의 동네를 즉시 카카오 API로 조회
+          kakao.maps.event.addListener(kakaoMap, "click", (mouseEvent) => {
+            const latlng = mouseEvent.latLng;
+            locateAtCoords(latlng.getLat(), latlng.getLng());
+          });
+
+          moveMapToAddress(getSelected().region_info);
+        } catch (err) {
+          console.warn("Kakao Map fallback:", err);
+        }
+      }
     }
 
     /**
