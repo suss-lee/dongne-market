@@ -2,3 +2,5 @@ fastapi
 uvicorn
 websockets
 pydantic
+python-dotenv
+supabase

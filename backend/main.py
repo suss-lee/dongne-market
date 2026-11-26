@@ -1,19 +1,29 @@
+import asyncio
 import hashlib
+import hmac
+import logging
 import os
+import secrets
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
+from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 from supabase import Client, create_client
 
 # 1. 환경변수 로드 및 Supabase 연결
-load_dotenv()
+load_dotenv(Path(__file__).with_name(".env"))
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+CHAT_SESSION_SECRET = os.getenv("CHAT_SESSION_SECRET") or secrets.token_hex(32)
+logger = logging.getLogger(__name__)
 
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError(".env 파일에 SUPABASE_URL과 SUPABASE_KEY가 설정되어 있지 않습니다.")
@@ -41,7 +51,8 @@ def serve_frontend():
             status_code=404,
             detail=f"index.html 파일을 찾을 수 없습니다. 경로 확인: {os.path.abspath(frontend_path)}",
         )
-    return FileResponse(frontend_path)
+    html = Path(frontend_path).read_text(encoding="utf-8")
+    return HTMLResponse(html.replace('content="static-preview"', 'content="fastapi"', 1))
 
 
 # ==========================================
@@ -49,6 +60,27 @@ def serve_frontend():
 # ==========================================
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def sign_chat_session(payload: str) -> str:
+    return hmac.new(CHAT_SESSION_SECRET.encode(), f"chat-session:{payload}".encode(), hashlib.sha256).hexdigest()
+
+
+def issue_chat_session(user_id: int) -> str:
+    payload = f"{user_id}.{int(time.time()) + 7 * 24 * 60 * 60}"
+    return f"{payload}.{sign_chat_session(payload)}"
+
+
+def chat_session_user(token: str) -> int:
+    try:
+        user_id, expires, signature = token.split(".")
+        if int(expires) > time.time() and hmac.compare_digest(
+            signature, sign_chat_session(f"{user_id}.{expires}")
+        ):
+            return int(user_id)
+    except ValueError:
+        pass
+    raise HTTPException(status_code=401, detail="채팅 기능을 사용하려면 다시 로그인해 주세요.")
 
 
 def get_user_profile(user_id: int) -> dict:
@@ -265,7 +297,7 @@ class ConnectionManager:
 
     async def broadcast(self, chatroom_id: int, payload: dict):
         dead_sockets = []
-        for ws in self.active_rooms.get(chatroom_id, []):
+        for ws in self.active_rooms.get(chatroom_id, [])[:]:
             try:
                 await ws.send_json(payload)
             except Exception:
@@ -275,6 +307,35 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+chat_updates = ConnectionManager()
+
+
+def room_members(chatroom_id: int) -> List[int]:
+    rows = (
+        supabase.table("chat_participant").select("user_id")
+        .eq("chatroom_id", chatroom_id).execute().data
+    )
+    return [row["user_id"] for row in rows]
+
+
+async def notify_chat_users(user_ids: List[int], payload: dict):
+    for user_id in set(user_ids):
+        await chat_updates.broadcast(user_id, payload)
+
+
+async def notify_reservation_change(reservation: dict):
+    try:
+        seller = await run_in_threadpool(
+            lambda: supabase.table("product_post").select("user_id")
+            .eq("post_id", reservation["post_id"]).execute().data
+        )
+    except Exception:
+        logger.exception("Could not notify the seller about a saved reservation")
+        seller = []
+    await notify_chat_users(
+        [reservation["user_id"], *(row["user_id"] for row in seller)],
+        {"type": "reservation", "post_id": reservation["post_id"], "buyer_id": reservation["user_id"]},
+    )
 
 
 # ==========================================
@@ -303,7 +364,8 @@ def signup(req: SignupRequest):
         .execute()
     )
     new_user = res.data[0]
-    return {"message": "회원가입 성공", "user": get_user_profile(new_user["user_id"])}
+    user_id = new_user["user_id"]
+    return {"message": "회원가입 성공", "user": get_user_profile(user_id), "chat_session": issue_chat_session(user_id)}
 
 
 @app.post("/api/login", tags=["회원"])
@@ -317,7 +379,8 @@ def login(req: LoginRequest):
     if not res.data or res.data[0]["password"] != hash_password(req.password):
         raise HTTPException(status_code=401, detail="전화번호 또는 비밀번호가 올바르지 않습니다.")
 
-    return {"message": "로그인 성공", "user": get_user_profile(res.data[0]["user_id"])}
+    user_id = res.data[0]["user_id"]
+    return {"message": "로그인 성공", "user": get_user_profile(user_id), "chat_session": issue_chat_session(user_id)}
 
 
 @app.get("/api/users/{user_id}", tags=["회원"])
@@ -530,6 +593,12 @@ def toggle_wishlist(req: WishlistToggleRequest):
 # 5. 예약정보 (ReservationInfo) API
 # ==========================================
 @app.post("/api/reservations", tags=["예약"])
+async def create_reservation_endpoint(req: ReservationCreateRequest):
+    result = await run_in_threadpool(create_reservation, req)
+    await notify_reservation_change(result["reservation"])
+    return result
+
+
 def create_reservation(req: ReservationCreateRequest):
     payload = {
         "post_id": req.post_id,
@@ -544,6 +613,12 @@ def create_reservation(req: ReservationCreateRequest):
 
 
 @app.patch("/api/reservations/{reservation_id}", tags=["예약"])
+async def update_reservation_endpoint(reservation_id: int, req: ReservationStatusUpdateRequest):
+    result = await run_in_threadpool(update_reservation, reservation_id, req)
+    await notify_reservation_change(result["reservation"])
+    return result
+
+
 def update_reservation(reservation_id: int, req: ReservationStatusUpdateRequest):
     if req.reservation_status not in ("예약대기", "예약확정", "예약취소", "거래완료"):
         raise HTTPException(status_code=400, detail="유효하지 않은 예약 상태입니다.")
@@ -713,6 +788,29 @@ def get_or_create_chatroom(req: ChatroomCreateRequest):
     return {"message": "새 채팅방 생성 완료", "chatroom_id": chatroom_id}
 
 
+@app.delete("/api/chatrooms/{chatroom_id}", tags=["채팅"])
+async def delete_chatroom(chatroom_id: int, authorization: str = Header(default="")):
+    user_id = chat_session_user(authorization.removeprefix("Bearer "))
+    members = await run_in_threadpool(room_members, chatroom_id)
+    if user_id not in members:
+        raise HTTPException(status_code=404, detail="삭제할 채팅방을 찾을 수 없습니다.")
+
+    try:
+        deleted = await run_in_threadpool(
+            lambda: supabase.table("chatroom").delete().eq("chatroom_id", chatroom_id).execute().data
+        )
+    except APIError as error:
+        if error.code == "23503":
+            raise HTTPException(status_code=409, detail="채팅방 삭제를 위한 데이터베이스 설정이 필요해요.") from error
+        raise
+    if not deleted:
+        raise HTTPException(status_code=404, detail="삭제할 채팅방을 찾을 수 없습니다.")
+    payload = {"type": "room_deleted", "chatroom_id": chatroom_id, "deleted_by": user_id}
+    await notify_chat_users(members, payload)
+    await manager.broadcast(chatroom_id, payload)
+    return {"message": "채팅방 삭제 완료"}
+
+
 @app.get("/api/chatrooms/{user_id}", tags=["채팅"])
 def get_chatrooms(user_id: int):
     part_res = (
@@ -770,26 +868,29 @@ def get_chatrooms(user_id: int):
         .select("*")
         .in_("chatroom_id", room_ids)
         .order("sent_at", desc=True)
+        .order("message_id", desc=True)
         .execute()
         .data
     )
     last_msg_map: Dict[int, dict] = {}
+    last_received_map: Dict[int, int] = {}
     for m in messages:
-        if m["chatroom_id"] not in last_msg_map:
-            last_msg_map[m["chatroom_id"]] = m
+        cid = m["chatroom_id"]
+        last_msg_map.setdefault(cid, m)
+        if m["user_id"] != user_id:
+            last_received_map[cid] = max(last_received_map.get(cid, 0), m["message_id"])
 
     reservations = (
         supabase.table("reservation_info")
         .select("*")
         .in_("post_id", post_ids)
-        .order("reservation_at", desc=True)
+        .order("reservation_id", desc=True)
         .execute()
         .data
     )
-    latest_res_map: Dict[int, dict] = {}
+    latest_res_map = {}
     for r in reservations:
-        if r["post_id"] not in latest_res_map:
-            latest_res_map[r["post_id"]] = r
+        latest_res_map.setdefault((r["post_id"], r["user_id"]), r)
 
     result = []
     for room in rooms:
@@ -800,7 +901,8 @@ def get_chatrooms(user_id: int):
         )
         last_msg = last_msg_map.get(cid)
         post = post_map.get(room["post_id"])
-        latest_res = latest_res_map.get(room["post_id"])
+        buyer_id = partner_id if post and post["user_id"] == user_id else user_id
+        latest_res = latest_res_map.get((room["post_id"], buyer_id))
 
         result.append(
             {
@@ -812,6 +914,7 @@ def get_chatrooms(user_id: int):
                 "post": post,
                 "last_message": last_msg["content"] if last_msg else "대화를 시작해 보세요.",
                 "last_sent_at": last_msg["sent_at"] if last_msg else room["chat_created"],
+                "last_received_message_id": last_received_map.get(cid, 0),
                 "latest_reservation": latest_res,
             }
         )
@@ -844,7 +947,8 @@ def get_chat_messages(chatroom_id: int):
         supabase.table("chat_message")
         .select("*")
         .eq("chatroom_id", chatroom_id)
-        .order("sent_at")
+        .order("sent_at", desc=True)
+        .order("message_id", desc=True)
         .execute()
         .data
     )
@@ -862,22 +966,26 @@ def get_chat_messages(chatroom_id: int):
 
     enriched_msgs = [
         {**m, "sender_nickname": user_map.get(m["user_id"], "알 수 없음")}
-        for m in msgs
+        for m in reversed(msgs)
     ]
 
+    members = room_members(chatroom_id)
+    buyer_id = next((member for member in members if post and member != post["user_id"]), None)
     latest_res = (
         supabase.table("reservation_info")
         .select("*")
         .eq("post_id", room["post_id"])
-        .order("reservation_at", desc=True)
+        .eq("user_id", buyer_id)
+        .order("reservation_id", desc=True)
         .limit(1)
         .execute()
-        .data
+        .data if buyer_id is not None else []
     )
 
     return {
         "chatroom_id": chatroom_id,
         "post": post,
+        "buyer_id": buyer_id,
         "latest_reservation": latest_res[0] if latest_res else None,
         "messages": enriched_msgs,
     }
@@ -885,13 +993,26 @@ def get_chat_messages(chatroom_id: int):
 
 @app.post("/api/chatrooms/{chatroom_id}/messages", tags=["채팅"])
 async def send_chat_message(chatroom_id: int, req: ChatMessageCreateRequest):
+    members = await run_in_threadpool(room_members, chatroom_id)
+    if req.user_id not in members:
+        raise HTTPException(status_code=404, detail="채팅방을 찾을 수 없습니다.")
+    payload = await run_in_threadpool(save_chat_message, chatroom_id, req)
+    await manager.broadcast(chatroom_id, payload)
+    await notify_chat_users(members, {"type": "message", "chatroom_id": chatroom_id})
+    return payload
+
+
+def save_chat_message(chatroom_id: int, req: ChatMessageCreateRequest):
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="메시지를 입력해 주세요.")
     saved = (
         supabase.table("chat_message")
         .insert(
             {
                 "chatroom_id": chatroom_id,
                 "user_id": req.user_id,
-                "content": req.content,
+                "content": content,
             }
         )
         .execute()
@@ -903,12 +1024,33 @@ async def send_chat_message(chatroom_id: int, req: ChatMessageCreateRequest):
         .eq("user_id", req.user_id)
         .execute()
     )
-    payload = {
+    return {
         **saved,
         "sender_nickname": user_res.data[0]["nickname"] if user_res.data else "알 수 없음",
     }
-    await manager.broadcast(chatroom_id, payload)
-    return payload
+
+
+@app.websocket("/ws/chat-updates")
+async def websocket_chat_updates(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        token = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+        user_id = chat_session_user(token)
+    except (HTTPException, asyncio.TimeoutError):
+        await websocket.close(code=1008)
+        return
+    except WebSocketDisconnect:
+        return
+
+    chat_updates.active_rooms.setdefault(user_id, []).append(websocket)
+    try:
+        await websocket.send_json({"type": "ready"})
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        chat_updates.disconnect(user_id, websocket)
 
 
 @app.websocket("/ws/chat/{chatroom_id}")
@@ -917,33 +1059,9 @@ async def websocket_chat(websocket: WebSocket, chatroom_id: int):
     try:
         while True:
             data = await websocket.receive_json()
-            user_id = int(data["user_id"])
-            content = str(data["content"]).strip()
-            if not content:
-                continue
-
-            saved = (
-                supabase.table("chat_message")
-                .insert(
-                    {
-                        "chatroom_id": chatroom_id,
-                        "user_id": user_id,
-                        "content": content,
-                    }
-                )
-                .execute()
-                .data[0]
-            )
-            user_res = (
-                supabase.table("users")
-                .select("nickname")
-                .eq("user_id", user_id)
-                .execute()
-            )
-            payload = {
-                **saved,
-                "sender_nickname": user_res.data[0]["nickname"] if user_res.data else "알 수 없음",
-            }
-            await manager.broadcast(chatroom_id, payload)
+            if str(data["content"]).strip():
+                await send_chat_message(chatroom_id, ChatMessageCreateRequest(**data))
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(chatroom_id, websocket)

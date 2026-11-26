@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
+  <meta name="dongne-api" content="static-preview" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>동네마켓 - 가까운 이웃과 가벼운 거래</title>
 
@@ -48,6 +49,44 @@
       padding: 0;
     }
 
+    #app { position: relative; }
+    #modal-root[hidden], #chat-nav-badge[hidden] { display: none; }
+    #modal-root {
+      background: rgba(24, 35, 30, .4);
+      position: absolute;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    #modal-root > [role="dialog"] {
+      background: white;
+      color: var(--ink);
+      width: 100%;
+      max-width: 390px;
+      max-height: calc(100% - 16px);
+      overflow-y: auto;
+    }
+    #toast-root {
+      position: absolute;
+      inset: auto 16px 80px;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .toast-message {
+      background: var(--ink);
+      color: white;
+      border-radius: 999px;
+      padding: 10px 16px;
+      overflow-wrap: anywhere;
+    }
+    .toast-message[data-type="error"] { background: #B91C1C; }
+
     @keyframes gpsPulse {
       0% { transform: scale(0.88); opacity: 0.55; }
       70% { transform: scale(1.24); opacity: 0.08; }
@@ -69,7 +108,7 @@
   </style>
 
   <script>
-    tailwind.config = {
+    if (window.tailwind) tailwind.config = {
       theme: {
         extend: {
           fontFamily: {
@@ -115,12 +154,14 @@
       <!-- Custom Bottom Sheet / Modal Layer (no alert/confirm) -->
       <div
         id="modal-root"
-        class="hidden fixed sm:absolute inset-0 z-40 bg-ink/40 flex items-end justify-center transition-opacity"
+        hidden
+        class="fixed sm:absolute inset-0 z-40"
       ></div>
 
       <!-- Toast Feedback Layer -->
       <div
         id="toast-root"
+        role="status"
         class="pointer-events-none fixed sm:absolute inset-x-4 bottom-20 z-50 flex flex-col items-center gap-2"
       ></div>
     </div>
@@ -134,16 +175,14 @@
       location.protocol === "file:" ||
       location.hostname === "127.0.0.1" ||
       location.hostname === "localhost";
-    const IS_SERVED_FROM_BACKEND =
-      (location.hostname === "127.0.0.1" || location.hostname === "localhost") &&
-      (location.protocol === "http:" || location.protocol === "https:");
+    const IS_SERVED_FROM_BACKEND = document.querySelector('meta[name="dongne-api"]').content === "fastapi";
 
     const API_BASE = IS_SERVED_FROM_BACKEND ? location.origin : "http://127.0.0.1:8000";
     const WS_BASE = IS_SERVED_FROM_BACKEND
       ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`
       : "ws://127.0.0.1:8000";
 
-    let USE_MOCK = !IS_LOCAL;
+    let USE_MOCK = !IS_SERVED_FROM_BACKEND && !IS_LOCAL;
 
     const SESSION_KEY = "dongne_user";
     const DRAFT_KEY = "dongne_post_draft_v2";
@@ -455,15 +494,37 @@
     /* =========================================================================
        4. API SERVICE LAYER (1:1 MATCH WITH FASTAPI 10-TABLE ENDPOINTS)
        ========================================================================= */
+    const MOCK_CHAT_KEY = "dongne_mock_chat_v1";
+    const MOCK_CHAT_TABLES = ["chatroom", "chat_participant", "chat_message", "reservation_info"];
+
+    function loadMockChats() {
+      const shared = JSON.parse(localStorage.getItem(MOCK_CHAT_KEY) || "null");
+      if (!shared) return;
+      for (const table of MOCK_CHAT_TABLES) mockDB[table] = shared[table];
+      for (const post of mockDB.product_post) {
+        if (shared.postStatuses[post.post_id]) post.status = shared.postStatuses[post.post_id];
+      }
+    }
+
+    function saveMockChats() {
+      const shared = Object.fromEntries(MOCK_CHAT_TABLES.map((table) => [table, mockDB[table]]));
+      shared.postStatuses = Object.fromEntries(mockDB.product_post.map((post) => [post.post_id, post.status]));
+      localStorage.setItem(MOCK_CHAT_KEY, JSON.stringify(shared));
+      refreshChats();
+    }
+
     async function apiFetch(path, options = {}) {
       try {
         const res = await fetch(`${API_BASE}${path}`, {
-          headers: { "Content-Type": "application/json", ...(options.headers || {}) },
           ...options,
+          headers: { "Content-Type": "application/json", ...options.headers },
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data.detail || `요청 처리에 실패했습니다. (HTTP ${res.status})`);
+          const error = new Error(typeof data.detail === "string" && data.detail.trim()
+            ? data.detail : `요청 처리에 실패했습니다. (HTTP ${res.status})`);
+          error.status = res.status;
+          throw error;
         }
         return data;
       } catch (err) {
@@ -648,9 +709,11 @@
             body: JSON.stringify({ status }),
           });
         }
+        loadMockChats();
         const found = mockDB.product_post.find((p) => p.post_id === Number(post_id));
         if (!found) throw new Error("게시글을 찾을 수 없습니다.");
         found.status = status;
+        saveMockChats();
         return { message: "상태 변경 완료", post: found };
       },
 
@@ -661,6 +724,7 @@
             method: "DELETE",
           });
         }
+        loadMockChats();
         const pid = Number(post_id);
         const uid = Number(user_id);
         const idx = mockDB.product_post.findIndex((p) => p.post_id === pid);
@@ -684,6 +748,7 @@
             (m) => !removedRoomIds.includes(m.chatroom_id)
           );
         }
+        saveMockChats();
         return { message: "게시글 삭제 완료", post_id: pid };
       },
 
@@ -740,6 +805,7 @@
             body: JSON.stringify({ post_id, user_id, reservation_at }),
           });
         }
+        loadMockChats();
         const reservation_id = Math.max(0, ...mockDB.reservation_info.map((r) => r.reservation_id)) + 1;
         const reservation = {
           reservation_id,
@@ -750,6 +816,7 @@
           user_id: Number(user_id),
         };
         mockDB.reservation_info.push(reservation);
+        saveMockChats();
         return { message: "예약 제안 완료", reservation };
       },
 
@@ -761,6 +828,7 @@
             body: JSON.stringify({ reservation_status }),
           });
         }
+        loadMockChats();
         const target = mockDB.reservation_info.find(
           (r) => r.reservation_id === Number(reservation_id)
         );
@@ -775,6 +843,7 @@
           const post = mockDB.product_post.find((p) => p.post_id === target.post_id);
           if (post) post.status = post_status;
         }
+        saveMockChats();
         return { message: `${reservation_status} 처리 완료`, reservation: target, post_status };
       },
 
@@ -783,6 +852,7 @@
         if (!USE_MOCK) {
           return apiFetch(`/api/reservations/${user_id}`);
         }
+        loadMockChats();
         const uid = Number(user_id);
         const myPostIds = mockDB.product_post.filter((p) => p.user_id === uid).map((p) => p.post_id);
         const matched = mockDB.reservation_info
@@ -807,6 +877,7 @@
             body: JSON.stringify({ post_id, buyer_id }),
           });
         }
+        loadMockChats();
         const post = mockDB.product_post.find((p) => p.post_id === Number(post_id));
         if (!post) throw new Error("게시글을 찾을 수 없습니다.");
         if (post.user_id === Number(buyer_id)) {
@@ -822,7 +893,7 @@
         if (existingRoom) {
           return { message: "기존 채팅방 입장", chatroom_id: existingRoom.chatroom_id };
         }
-        const chatroom_id = Math.max(0, ...mockDB.chatroom.map((r) => r.chatroom_id)) + 1;
+        const chatroom_id = Math.max(Date.now(), ...mockDB.chatroom.map((r) => r.chatroom_id + 1));
         mockDB.chatroom.push({
           chatroom_id,
           chat_created: new Date().toISOString(),
@@ -831,7 +902,22 @@
         let pid = Math.max(0, ...mockDB.chat_participant.map((p) => p.participant_id)) + 1;
         mockDB.chat_participant.push({ participant_id: pid++, user_id: post.user_id, chatroom_id });
         mockDB.chat_participant.push({ participant_id: pid++, user_id: Number(buyer_id), chatroom_id });
+        saveMockChats();
         return { message: "새 채팅방 생성 완료", chatroom_id };
+      },
+
+      async deleteChatroom(chatroomId, user) {
+        if (!USE_MOCK) {
+          return apiFetch(`/api/chatrooms/${chatroomId}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${user.chat_session || ""}` },
+          });
+        }
+        loadMockChats();
+        mockDB.chatroom = mockDB.chatroom.filter((room) => room.chatroom_id !== chatroomId);
+        mockDB.chat_participant = mockDB.chat_participant.filter((part) => part.chatroom_id !== chatroomId);
+        mockDB.chat_message = mockDB.chat_message.filter((message) => message.chatroom_id !== chatroomId);
+        saveMockChats();
       },
 
       // 16. GET /api/chatrooms/{user_id}
@@ -839,6 +925,7 @@
         if (!USE_MOCK) {
           return apiFetch(`/api/chatrooms/${user_id}`);
         }
+        loadMockChats();
         const uid = Number(user_id);
         const roomIds = mockDB.chat_participant
           .filter((p) => p.user_id === uid)
@@ -857,9 +944,10 @@
               .filter((m) => m.chatroom_id === cid)
               .sort((a, b) => new Date(b.sent_at) - new Date(a.sent_at));
             const lastMsg = msgs[0] || null;
+            const buyerId = parts.find((part) => part.user_id !== post?.user_id)?.user_id;
             const resList = mockDB.reservation_info
-              .filter((r) => r.post_id === room.post_id)
-              .sort((a, b) => new Date(b.reservation_at) - new Date(a.reservation_at));
+              .filter((r) => r.post_id === room.post_id && r.user_id === buyerId)
+              .sort((a, b) => b.reservation_id - a.reservation_id);
             return {
               chatroom_id: cid,
               post_id: room.post_id,
@@ -869,6 +957,7 @@
               post: post ? mockEnrichPost(post, uid) : null,
               last_message: lastMsg ? lastMsg.content : "대화를 시작해 보세요.",
               last_sent_at: lastMsg ? lastMsg.sent_at : room.chat_created,
+              last_received_message_id: msgs.find((m) => m.user_id !== uid)?.message_id || 0,
               latest_reservation: resList[0] || null,
             };
           })
@@ -881,9 +970,12 @@
         if (!USE_MOCK) {
           return apiFetch(`/api/chatrooms/${chatroom_id}/messages`);
         }
+        loadMockChats();
         const room = mockDB.chatroom.find((r) => r.chatroom_id === Number(chatroom_id));
-        if (!room) throw new Error("채팅방을 찾을 수 없습니다.");
+        if (!room) throw Object.assign(new Error("채팅방을 찾을 수 없습니다."), { status: 404 });
         const post = mockDB.product_post.find((p) => p.post_id === room.post_id);
+        const buyerId = mockDB.chat_participant.find((part) =>
+          part.chatroom_id === room.chatroom_id && part.user_id !== post?.user_id)?.user_id;
         const msgs = mockDB.chat_message
           .filter((m) => m.chatroom_id === room.chatroom_id)
           .sort((a, b) => new Date(a.sent_at) - new Date(b.sent_at))
@@ -892,11 +984,12 @@
             return { ...m, sender_nickname: sender ? sender.nickname : "알 수 없음" };
           });
         const resList = mockDB.reservation_info
-          .filter((r) => r.post_id === room.post_id)
-          .sort((a, b) => new Date(b.reservation_at) - new Date(a.reservation_at));
+          .filter((r) => r.post_id === room.post_id && r.user_id === buyerId)
+          .sort((a, b) => b.reservation_id - a.reservation_id);
         return {
           chatroom_id: room.chatroom_id,
           post: post ? mockEnrichPost(post) : null,
+          buyer_id: buyerId,
           latest_reservation: resList[0] || null,
           messages: msgs,
         };
@@ -910,7 +1003,11 @@
             body: JSON.stringify({ user_id, content }),
           });
         }
-        const message_id = Math.max(0, ...mockDB.chat_message.map((m) => m.message_id)) + 1;
+        loadMockChats();
+        if (!mockDB.chatroom.some((room) => room.chatroom_id === Number(chatroom_id))) {
+          throw new Error("채팅방을 찾을 수 없습니다.");
+        }
+        const message_id = Math.max(Date.now(), ...mockDB.chat_message.map((m) => m.message_id + 1));
         const sender = mockDB.users.find((u) => u.user_id === Number(user_id));
         const saved = {
           message_id,
@@ -921,6 +1018,7 @@
           sender_nickname: sender ? sender.nickname : "알 수 없음",
         };
         mockDB.chat_message.push(saved);
+        saveMockChats();
         return saved;
       },
     };
@@ -984,9 +1082,6 @@
       activeChatroomId: null,
       activePartnerId: null,
       activePartnerNickname: "",
-      activeChatMessages: [],
-      activeSocket: null,
-      wsStatus: "disconnected", // connecting | connected | disconnected
       draftPost: loadPostDraft(),
     };
 
@@ -1132,23 +1227,33 @@
     }
 
     function showToast(message, type = "default") {
+      if (typeof message !== "string" || !message.trim()) return;
       const root = document.getElementById("toast-root");
       const el = document.createElement("div");
-      const tone = type === "error" ? "bg-danger" : "bg-ink/95";
-      el.className = `${tone} text-white text-[13px] font-medium px-4 py-2.5 rounded-full shadow-lg transition-all duration-300 opacity-0 translate-y-2 text-center max-w-[340px]`;
+      el.dataset.type = type;
+      el.className = "toast-message text-[13px] font-medium px-4 py-2.5 rounded-full shadow-lg text-center max-w-[340px]";
       el.textContent = message;
       root.appendChild(el);
-      requestAnimationFrame(() => el.classList.remove("opacity-0", "translate-y-2"));
-      setTimeout(() => {
-        el.classList.add("opacity-0", "translate-y-2");
-        setTimeout(() => el.remove(), 260);
-      }, 2400);
+      setTimeout(() => el.remove(), 2400);
     }
 
     function openModal(html) {
       const modalRoot = document.getElementById("modal-root");
       modalRoot.innerHTML = html;
-      modalRoot.classList.remove("hidden");
+      const panel = modalRoot.firstElementChild;
+      if (!panel?.textContent.trim()) return closeModal();
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-modal", "true");
+      panel.tabIndex = -1;
+      const heading = panel.querySelector("h2, h3");
+      if (heading) {
+        heading.id ||= "modal-heading";
+        panel.setAttribute("aria-labelledby", heading.id);
+      } else {
+        panel.setAttribute("aria-label", "메뉴");
+      }
+      modalRoot.hidden = false;
+      panel.focus();
       modalRoot.onclick = (e) => {
         if (e.target === modalRoot) closeModal();
       };
@@ -1156,9 +1261,13 @@
 
     function closeModal() {
       const modalRoot = document.getElementById("modal-root");
-      modalRoot.classList.add("hidden");
+      modalRoot.hidden = true;
       modalRoot.innerHTML = "";
     }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !document.getElementById("modal-root").hidden) closeModal();
+    });
 
     /**
      * Custom confirmation modal for deleting own posts (no browser confirm())
@@ -1218,25 +1327,120 @@
       };
     }
 
-    function closeActiveSocket() {
-      if (state.activeSocket) {
-        try {
-          state.activeSocket.onclose = null;
-          state.activeSocket.onmessage = null;
-          state.activeSocket.onerror = null;
-          state.activeSocket.close();
-        } catch (e) {
-          console.warn("Socket close warning:", e);
-        }
-        state.activeSocket = null;
-      }
-      state.wsStatus = "disconnected";
+    let chatSocket = null;
+    let chatConnected = false;
+    let rejectedChatSession = null;
+    let chatRooms = [];
+    let chatListRequest = 0;
+    let updateChatList = null;
+    let syncOpenChat = null;
+    let lastChatSync = 0;
+
+    function chatReadKey(roomId) {
+      return `dongne_chat_read:${USE_MOCK ? "demo" : "server"}:${state.currentUser.user_id}:${roomId}`;
     }
 
-    function navigate(nextScreen, params = {}) {
-      if (state.screen === "chatroom" && nextScreen !== "chatroom") {
-        closeActiveSocket();
+    function isUnread(room) {
+      return room.last_received_message_id > Number(localStorage.getItem(chatReadKey(room.chatroom_id)) || 0);
+    }
+
+    function markChatRead(roomId, messages) {
+      const key = chatReadKey(roomId);
+      const previous = Number(localStorage.getItem(key) || 0);
+      const latest = messages.reduce((id, message) => message.user_id === state.currentUser.user_id
+        ? id : Math.max(id, message.message_id), previous);
+      if (latest > previous) localStorage.setItem(key, String(latest));
+    }
+
+    function renderChatBadge() {
+      const badge = document.getElementById("chat-nav-badge");
+      if (!badge || !state.currentUser) return;
+      const count = chatRooms.filter(isUnread).length;
+      badge.hidden = count === 0;
+      badge.textContent = count > 99 ? "99+" : String(count);
+      badge.parentElement.setAttribute("aria-label", count ? `채팅, 읽지 않은 대화 ${count}개` : "채팅");
+    }
+
+    async function refreshChats() {
+      const userId = state.currentUser?.user_id;
+      if (!userId) return;
+      const request = ++chatListRequest;
+      try {
+        const rooms = await api.getChatrooms(userId);
+        if (request !== chatListRequest || state.currentUser?.user_id !== userId) return;
+        chatRooms = rooms;
+        renderChatBadge();
+        updateChatList?.(rooms);
+      } catch (error) {
+        if (request === chatListRequest) updateChatList?.(null, error);
       }
+    }
+
+    function chatConnectionLabel() {
+      if (USE_MOCK) return "데모 채팅";
+      return chatConnected ? "실시간 채팅 연결됨" : "자동 새로고침 중";
+    }
+
+    function handleChatUpdate(event) {
+      syncOpenChat?.(event);
+      refreshChats();
+    }
+
+    function connectChatUpdates() {
+      const session = state.currentUser?.chat_session;
+      if (USE_MOCK || !session || chatSocket || session === rejectedChatSession) return;
+
+      const socket = new WebSocket(`${WS_BASE}/ws/chat-updates`);
+      chatSocket = socket;
+      socket.onopen = () => {
+        if (chatSocket === socket) socket.send(session);
+      };
+      socket.onmessage = ({ data }) => {
+        if (chatSocket !== socket) return;
+        const event = JSON.parse(data);
+        if (event.type === "ready") chatConnected = true;
+        handleChatUpdate(event);
+      };
+      socket.onclose = (event) => {
+        if (chatSocket !== socket) return;
+        if (event.code === 1008) rejectedChatSession = session;
+        chatSocket = null;
+        chatConnected = false;
+        handleChatUpdate({ type: "refresh" });
+      };
+    }
+
+    function resetChatUpdates() {
+      const socket = chatSocket;
+      chatSocket = null;
+      socket?.close();
+      chatConnected = false;
+      chatRooms = [];
+      chatListRequest++;
+      lastChatSync = 0;
+    }
+
+    function pollChatUpdates() {
+      if (!state.currentUser) return;
+      connectChatUpdates();
+      if (Date.now() - lastChatSync < (chatConnected ? 30000 : 4000)) return;
+      lastChatSync = Date.now();
+      handleChatUpdate({ type: "refresh" });
+    }
+
+    window.addEventListener("storage", (event) => {
+      if (!state.currentUser) return;
+      if (USE_MOCK && event.key === MOCK_CHAT_KEY) handleChatUpdate({ type: "refresh" });
+      if (event.key?.startsWith("dongne_chat_read:")) {
+        renderChatBadge();
+        updateChatList?.(chatRooms);
+      }
+    });
+
+    function navigate(nextScreen, params = {}) {
+      closeModal();
+      syncOpenChat = null;
+      updateChatList = null;
       if (state.screen !== nextScreen) {
         state.prevScreen = state.screen;
       }
@@ -1248,6 +1452,7 @@
 
       state.screen = nextScreen;
       renderApp();
+      pollChatUpdates();
     }
 
     /* =========================================================================
@@ -1310,9 +1515,10 @@
                 <button
                   type="button"
                   data-nav-tab="${t.id}"
-                  class="flex flex-col items-center justify-center py-1 rounded-[10px] active:bg-surface-muted transition-colors"
+                  class="relative flex flex-col items-center justify-center py-1 rounded-[10px] active:bg-surface-muted transition-colors"
                 >
                   ${t.icon(active)}
+                  ${t.id === "chats" ? `<span id="chat-nav-badge" hidden aria-hidden="true" class="absolute top-0 left-[calc(50%+5px)] min-w-[16px] px-1 rounded-full bg-danger text-white text-[10px] font-bold leading-4 text-center"></span>` : ""}
                   <span class="mt-1 text-[10px] leading-[14.5px] ${
                     active ? "font-bold text-primary" : "font-normal text-muted"
                   }">${t.label}</span>
@@ -1326,6 +1532,7 @@
       nav.querySelectorAll("[data-nav-tab]").forEach((btn) => {
         btn.addEventListener("click", () => navigate(btn.dataset.navTab));
       });
+      renderChatBadge();
     }
 
     /* =========================================================================
@@ -1518,8 +1725,8 @@
         try {
           if (isLogin) {
             const res = await api.login({ phone_num, password });
-            state.currentUser = res.user;
-            saveSessionUser(res.user);
+            state.currentUser = { ...res.user, chat_session: res.chat_session };
+            saveSessionUser(state.currentUser);
             showToast(`${res.user.nickname}님, 반가워요!`);
             navigate(res.user.is_verified ? "home" : "verify");
           } else {
@@ -1528,8 +1735,8 @@
               throw new Error("닉네임을 입력해 주세요.");
             }
             const res = await api.signup({ phone_num, password, nickname });
-            state.currentUser = res.user;
-            saveSessionUser(res.user);
+            state.currentUser = { ...res.user, chat_session: res.chat_session };
+            saveSessionUser(state.currentUser);
             showToast("회원가입이 완료되었어요! 동네 인증을 진행해 주세요.");
             navigate("verify");
           }
@@ -1754,8 +1961,8 @@
               user_id: state.currentUser.user_id,
               neighborhood_id: selected.neighborhood_id,
             });
-            state.currentUser = res.user;
-            saveSessionUser(res.user);
+            state.currentUser = { ...res.user, chat_session: state.currentUser.chat_session };
+            saveSessionUser(state.currentUser);
             state.homeFilter.scope = "mine";
             showToast(res.message || `${selected.neighborhood_name} 동네 인증 완료!`);
             navigate("home");
@@ -2514,11 +2721,11 @@
         </div>
       `;
 
-      const loadChats = async () => {
-        const body = document.getElementById("chats-body");
-        if (!body) return;
-        try {
-          const rooms = await api.getChatrooms(state.currentUser.user_id);
+      const body = document.getElementById("chats-body");
+      updateChatList = (rooms, error) => {
+        if (!body.isConnected) return;
+        if (rooms) {
+          const scrollTop = body.lastElementChild?.scrollTop || 0;
           body.innerHTML = `
             <div class="flex-none px-[18px] pb-3">
               <p class="text-[14px] text-muted">참여 중인 채팅방 ${rooms.length}</p>
@@ -2559,9 +2766,13 @@
                                 <span class="text-[10px] text-muted flex-none">${formatChatListTime(room.last_sent_at)}</span>
                               </div>
                               <span class="text-[11px] text-muted truncate mt-0.5">${escapeHtml(room.post?.post_title || "")}</span>
-                              <p class="text-[13px] text-ink truncate mt-1">${escapeHtml((room.last_message || "").replace(/\n/g, " "))}</p>
+                              <div class="flex items-center gap-2 mt-1">
+                                <p class="text-[13px] text-ink truncate">${escapeHtml((room.last_message || "").replace(/\n/g, " "))}</p>
+                                ${isUnread(room) ? `<span class="flex-none rounded-full bg-danger px-1.5 py-0.5 text-[10px] font-bold text-white">새 메시지</span>` : ""}
+                              </div>
                               ${resBadge ? `<div class="mt-1.5">${resBadge}</div>` : ""}
                             </div>
+                            <button type="button" data-delete-room="${room.chatroom_id}" aria-label="${escapeHtml(room.partner_nickname)}님과의 채팅방 삭제" class="flex-none rounded-lg px-2 py-1 text-[11px] font-bold text-danger hover:bg-danger-soft">삭제</button>
                           </div>
                         `;
                       })
@@ -2579,49 +2790,86 @@
               })
             );
           });
-        } catch (err) {
+          body.lastElementChild.scrollTop = scrollTop;
+          body.querySelectorAll("[data-delete-room]").forEach((button) => {
+            button.addEventListener("click", (event) => {
+              event.stopPropagation();
+              openDeleteChatModal(Number(button.dataset.deleteRoom));
+            });
+          });
+        } else if (!body.querySelector("[data-open-room]")) {
           body.innerHTML = `
             <div class="py-16 px-6 text-center">
               <p class="text-[14px] font-bold text-[#B91C1C]">채팅 목록을 불러오지 못했어요</p>
-              <p class="mt-1 text-[12px] text-muted">${escapeHtml(err.message)}</p>
+              <p class="mt-1 text-[12px] text-muted">${escapeHtml(error.message)}</p>
             </div>
           `;
         }
       };
 
-      document.getElementById("refresh-chats-btn").addEventListener("click", loadChats);
-      await loadChats();
+      document.getElementById("refresh-chats-btn").addEventListener("click", refreshChats);
+      await refreshChats();
     }
 
-    /**
-     * [07] 1:1 채팅 (Real-time WebSocket + Inline Reservation Card)
-     */
+    function openDeleteChatModal(roomId) {
+      openModal(`
+        <div class="w-full max-w-[390px] rounded-t-[20px] p-5 flex flex-col gap-4 shadow-2xl">
+          <h3 class="text-[17px] font-bold text-ink">채팅방을 삭제할까요?</h3>
+          <p class="text-[13px] text-muted">두 사람의 채팅방과 대화 내용이 삭제됩니다. 삭제한 대화는 복구할 수 없어요.</p>
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" id="cancel-delete-chat" class="h-12 rounded-xl bg-surface-muted text-sm font-bold text-ink">취소</button>
+            <button type="button" id="confirm-delete-chat" class="h-12 rounded-xl bg-danger text-sm font-bold text-white disabled:opacity-60">삭제</button>
+          </div>
+        </div>
+      `);
+      document.getElementById("cancel-delete-chat").onclick = closeModal;
+      const button = document.getElementById("confirm-delete-chat");
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await api.deleteChatroom(roomId, state.currentUser);
+          if (button.isConnected) closeModal();
+          if (state.screen === "chatroom" && state.activeChatroomId === roomId) navigate("chats");
+          refreshChats();
+          showToast("채팅방이 삭제되었어요.");
+        } catch (error) {
+          showToast(error.message, "error");
+          button.disabled = false;
+        }
+      };
+    }
+
     async function renderChatroomScreen(root) {
-      closeActiveSocket();
+      const roomId = state.activeChatroomId;
+      const userId = state.currentUser.user_id;
       root.innerHTML = `
         <div class="flex-1 flex items-center justify-center bg-white text-[13px] text-muted">
           채팅방에 연결하는 중...
         </div>
       `;
+      const loading = root.firstElementChild;
 
       let roomData;
       try {
-        roomData = await api.getChatMessages(state.activeChatroomId);
+        roomData = await api.getChatMessages(roomId);
       } catch (err) {
+        if (!loading.isConnected) return;
         showToast(err.message, "error");
         navigate("chats");
         return;
       }
+      if (!loading.isConnected) return;
 
       let post = roomData.post;
       let latestReservation = roomData.latest_reservation;
-      state.activeChatMessages = [...(roomData.messages || [])];
+      let messages = roomData.messages || [];
 
       // Resolve partnerId & partnerNickname reliably
       if (!state.activePartnerId || !state.activePartnerNickname) {
         try {
-          const myRooms = await api.getChatrooms(state.currentUser.user_id);
-          const matched = myRooms.find((r) => r.chatroom_id === Number(state.activeChatroomId));
+          const myRooms = await api.getChatrooms(userId);
+          if (!loading.isConnected) return;
+          const matched = myRooms.find((r) => r.chatroom_id === roomId);
           if (matched) {
             state.activePartnerId = matched.partner_id;
             state.activePartnerNickname = matched.partner_nickname;
@@ -2630,13 +2878,14 @@
           // fallback below
         }
       }
+      if (!loading.isConnected) return;
 
       if (!state.activePartnerNickname) {
         if (post && post.user_id !== state.currentUser.user_id) {
           state.activePartnerId = post.user_id;
           state.activePartnerNickname = post.seller_nickname;
         } else {
-          const otherMsg = state.activeChatMessages.find(
+          const otherMsg = messages.find(
             (m) => m.user_id !== state.currentUser.user_id
           );
           if (otherMsg) {
@@ -2739,16 +2988,7 @@
         `;
       };
 
-      const renderStatusLabel = () => {
-        if (USE_MOCK) return `${escapeHtml(post?.neighborhood_name || "")} · 데모 실시간 채팅`;
-        const wsText =
-          state.wsStatus === "connected"
-            ? "실시간 채팅 연결됨"
-            : state.wsStatus === "connecting"
-            ? "실시간 채팅 연결중..."
-            : "실시간 채팅 재연결 대기";
-        return `${escapeHtml(post?.neighborhood_name || "")} · ${wsText}`;
-      };
+      const statusLabel = () => [post?.neighborhood_name, chatConnectionLabel()].filter(Boolean).join(" · ");
 
       root.innerHTML = `
         <div class="flex-1 flex flex-col min-h-0 bg-white">
@@ -2761,7 +3001,7 @@
               </button>
               <div class="flex flex-col min-w-0">
                 <span class="text-[17px] font-bold text-ink leading-tight truncate">${escapeHtml(partnerName)}</span>
-                <span id="chat-ws-subtitle" class="text-[10px] text-muted mt-0.5">${renderStatusLabel()}</span>
+                <span id="chat-ws-subtitle" class="text-[10px] text-muted mt-0.5">${escapeHtml(statusLabel())}</span>
               </div>
             </div>
             <button type="button" id="chat-menu-btn" aria-label="채팅 메뉴" class="p-2 rounded-[10px] hover:bg-surface-muted text-ink">
@@ -2802,12 +3042,12 @@
           <!-- Scrollable Chat Messages + Reservation Card -->
           <div id="chat-scroll-area" class="flex-1 overflow-y-auto px-[18px] py-4 flex flex-col gap-3">
             <div class="flex justify-center">
-              <span class="px-3 py-1 rounded-full bg-surface-muted text-[11px] text-muted">
-                ${formatChatDateDivider(state.activeChatMessages[0]?.sent_at)}
+              <span id="chat-date" class="px-3 py-1 rounded-full bg-surface-muted text-[11px] text-muted">
+                ${formatChatDateDivider(messages[0]?.sent_at)}
               </span>
             </div>
             <div id="chat-msg-list" class="flex flex-col gap-2.5">
-              ${state.activeChatMessages.map(buildMessageBubbleHtml).join("")}
+              ${messages.map(buildMessageBubbleHtml).join("")}
             </div>
             <div id="chat-reservation-slot">${buildReservationCardHtml()}</div>
           </div>
@@ -2854,115 +3094,91 @@
         if (box) box.scrollTop = box.scrollHeight;
       };
 
-      const appendMessageDeduped = (msg) => {
-        if (!msg || !msg.message_id) return;
-        if (state.activeChatMessages.some((m) => m.message_id === msg.message_id)) return;
-        state.activeChatMessages.push(msg);
-        const listEl = document.getElementById("chat-msg-list");
-        if (listEl) {
-          listEl.insertAdjacentHTML("beforeend", buildMessageBubbleHtml(msg));
-          scrollToBottom();
+      const view = root.firstElementChild;
+      const scroll = view.querySelector("#chat-scroll-area");
+      const messageList = view.querySelector("#chat-msg-list");
+      const reservationSlot = view.querySelector("#chat-reservation-slot");
+      const subtitle = view.querySelector("#chat-ws-subtitle");
+      const postStatus = view.querySelector("#chat-post-status");
+      let reservationBusy = false;
+      let roomRequest = 0;
+
+      const syncRoom = async (event = { type: "refresh" }) => {
+        if (!view.isConnected) return;
+        if (event.chatroom_id && event.chatroom_id !== roomId) return;
+        if (event.type === "reservation" && event.post_id !== post?.post_id) return;
+        if (event.type === "room_deleted") {
+          navigate("chats");
+          if (event.deleted_by !== userId) showToast("채팅방이 삭제되었어요.");
+          return;
         }
-      };
-
-      const bindReservationButtons = () => {
-        const slot = document.getElementById("chat-reservation-slot");
-        if (!slot) return;
-        slot.querySelectorAll("[data-res-btn]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
-            if (!latestReservation) return;
-            const nextStatus = btn.dataset.resBtn;
-            try {
-              const res = await api.updateReservation(latestReservation.reservation_id, nextStatus);
-              latestReservation = res.reservation;
-              if (res.post_status && post) {
-                post.status = res.post_status;
-                const stEl = document.getElementById("chat-post-status");
-                if (stEl) {
-                  stEl.textContent = post.status;
-                  stEl.className = `text-[11px] font-bold flex-none ${
-                    post.status === "예약중" ? "text-reserved-text" : "text-primary"
-                  }`;
-                }
-              }
-              slot.innerHTML = buildReservationCardHtml();
-              bindReservationButtons();
-              scrollToBottom();
-              showToast(res.message || `${nextStatus} 처리되었어요.`);
-            } catch (err) {
-              showToast(err.message, "error");
-            }
-          });
-        });
-      };
-
-      bindReservationButtons();
-      scrollToBottom();
-
-      // Open Real-Time WebSocket in Real API Mode
-      if (!USE_MOCK) {
-        state.wsStatus = "connecting";
-        const subEl = document.getElementById("chat-ws-subtitle");
-        if (subEl) subEl.textContent = renderStatusLabel();
-
+        subtitle.textContent = statusLabel();
+        const request = ++roomRequest;
         try {
-          const ws = new WebSocket(`${WS_BASE}/ws/chat/${state.activeChatroomId}`);
-          state.activeSocket = ws;
-
-          ws.onopen = () => {
-            state.wsStatus = "connected";
-            const el = document.getElementById("chat-ws-subtitle");
-            if (el) el.textContent = renderStatusLabel();
-          };
-
-          ws.onmessage = (event) => {
-            try {
-              const incoming = JSON.parse(event.data);
-              appendMessageDeduped(incoming);
-            } catch (e) {
-              console.error("WS message parse error:", e);
-            }
-          };
-
-          ws.onclose = () => {
-            state.wsStatus = "disconnected";
-            const el = document.getElementById("chat-ws-subtitle");
-            if (el) el.textContent = renderStatusLabel();
-          };
-
-          ws.onerror = () => {
-            state.wsStatus = "disconnected";
-            const el = document.getElementById("chat-ws-subtitle");
-            if (el) el.textContent = renderStatusLabel();
-          };
-        } catch (err) {
-          console.warn("WebSocket init failed, will use HTTP fallback:", err);
+          const fresh = await api.getChatMessages(roomId);
+          if (!view.isConnected || request !== roomRequest) return;
+          const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48;
+          const nextMessages = fresh.messages || [];
+          const messagesChanged = messages.length !== nextMessages.length ||
+            messages.some((message, index) => message.message_id !== nextMessages[index]?.message_id);
+          if (messagesChanged) {
+            messages = nextMessages;
+            messageList.innerHTML = messages.map(buildMessageBubbleHtml).join("");
+            view.querySelector("#chat-date").textContent = formatChatDateDivider(messages[0]?.sent_at);
+          }
+          const reservationChanged = JSON.stringify(latestReservation) !== JSON.stringify(fresh.latest_reservation);
+          post = fresh.post;
+          latestReservation = fresh.latest_reservation;
+          if (reservationChanged) reservationSlot.innerHTML = buildReservationCardHtml();
+          postStatus.textContent = post?.status || "판매중";
+          postStatus.classList.toggle("text-reserved-text", post?.status === "예약중");
+          postStatus.classList.toggle("text-primary", post?.status !== "예약중");
+          if ((messagesChanged && nearBottom) || reservationChanged) scrollToBottom();
+          if (!document.hidden) markChatRead(roomId, messages);
+        } catch (error) {
+          if (!view.isConnected || request !== roomRequest) return;
+          if (error.status === 404) {
+            navigate("chats");
+            showToast(error.message);
+          } else if (event.type === "manual") {
+            showToast(error.message, "error");
+          }
         }
-      }
+      };
+
+      reservationSlot.addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-res-btn]");
+        if (!button || !latestReservation || reservationBusy) return;
+        reservationBusy = true;
+        button.disabled = true;
+        try {
+          const result = await api.updateReservation(latestReservation.reservation_id, button.dataset.resBtn);
+          await syncRoom();
+          if (view.isConnected) showToast(result.message);
+        } catch (error) {
+          if (view.isConnected) showToast(error.message, "error");
+        } finally {
+          reservationBusy = false;
+          button.disabled = false;
+        }
+      });
+
+      syncOpenChat = syncRoom;
+      if (!document.hidden) markChatRead(roomId, messages);
+      scrollToBottom();
+      syncRoom();
 
       const sendMessageText = async (rawText) => {
         const content = rawText.trim();
-        if (!content) return;
-
-        if (!USE_MOCK && state.activeSocket && state.activeSocket.readyState === WebSocket.OPEN) {
-          state.activeSocket.send(
-            JSON.stringify({
-              user_id: state.currentUser.user_id,
-              content,
-            })
-          );
-          return;
-        }
-
-        // HTTP Fallback (or Demo mode)
+        if (!content) return true;
         try {
-          const saved = await api.sendChatMessage(state.activeChatroomId, {
-            user_id: state.currentUser.user_id,
-            content,
-          });
-          appendMessageDeduped(saved);
-        } catch (err) {
-          showToast(err.message, "error");
+          await api.sendChatMessage(roomId, { user_id: userId, content });
+          syncRoom();
+          refreshChats();
+          return true;
+        } catch (error) {
+          if (view.isConnected) showToast(error.message, "error");
+          return false;
         }
       };
 
@@ -2974,9 +3190,13 @@
       document.getElementById("chat-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const input = document.getElementById("chat-input");
+        const button = e.currentTarget.querySelector('button[type="submit"]');
+        if (button.disabled) return;
         const text = input.value;
         input.value = "";
-        await sendMessageText(text);
+        button.disabled = true;
+        if (!(await sendMessageText(text)) && !input.value) input.value = text;
+        button.disabled = false;
       });
 
       root.querySelectorAll("[data-quick-chip]").forEach((btn) => {
@@ -3027,37 +3247,34 @@
         `);
 
         document.getElementById("close-res-modal").onclick = closeModal;
-        document.getElementById("submit-reservation-btn").onclick = async () => {
+        const submit = document.getElementById("submit-reservation-btn");
+        submit.onclick = async () => {
           const dateVal = document.getElementById("res-date-input").value || todayStr;
           const timeVal = document.getElementById("res-time-input").value || "19:00";
           const localDateTime = new Date(`${dateVal}T${timeVal}:00`);
-          const isoAt = Number.isNaN(localDateTime.getTime())
-            ? new Date().toISOString()
-            : localDateTime.toISOString();
+          if (Number.isNaN(localDateTime.getTime())) {
+            showToast("약속 날짜와 시간을 확인해 주세요.", "error");
+            return;
+          }
+          if (!post || !roomData.buyer_id) {
+            showToast("이 채팅방의 거래 정보를 찾을 수 없어요.", "error");
+            return;
+          }
 
-          // user_id in ReservationInfo is buyer_id
-          const isSeller = post && post.user_id === state.currentUser.user_id;
-          const buyerId = isSeller
-            ? state.activePartnerId || state.currentUser.user_id
-            : state.currentUser.user_id;
-
+          submit.disabled = true;
           try {
-            const res = await api.createReservation({
+            await api.createReservation({
               post_id: post.post_id,
-              user_id: buyerId,
-              reservation_at: isoAt,
+              user_id: roomData.buyer_id,
+              reservation_at: localDateTime.toISOString(),
             });
-            latestReservation = res.reservation;
-            closeModal();
-            const slot = document.getElementById("chat-reservation-slot");
-            if (slot) {
-              slot.innerHTML = buildReservationCardHtml();
-              bindReservationButtons();
-              scrollToBottom();
-            }
-            showToast("거래 약속을 제안했어요!");
+            if (submit.isConnected) closeModal();
+            syncRoom();
+            if (view.isConnected) showToast("거래 약속을 제안했어요!");
           } catch (err) {
-            showToast(err.message, "error");
+            if (submit.isConnected) showToast(err.message, "error");
+          } finally {
+            submit.disabled = false;
           }
         };
       });
@@ -3068,18 +3285,20 @@
           <div class="w-full max-w-[390px] bg-white rounded-t-[20px] p-4 flex flex-col gap-2 shadow-2xl">
             <button type="button" id="menu-refresh-chat" class="w-full h-[46px] rounded-[12px] text-[14px] font-medium text-ink hover:bg-surface-muted">대화·약속 새로고침</button>
             <button type="button" id="menu-open-post" class="w-full h-[46px] rounded-[12px] text-[14px] font-medium text-ink hover:bg-surface-muted">상품 상세 보기</button>
+            <button type="button" id="menu-delete-chat" class="w-full h-[46px] rounded-[12px] text-[14px] font-bold text-danger hover:bg-danger-soft">채팅방 삭제</button>
             <button type="button" id="menu-close-sheet" class="w-full h-[46px] rounded-[12px] text-[14px] font-bold text-muted bg-surface-muted">닫기</button>
           </div>
         `);
         document.getElementById("menu-refresh-chat").onclick = () => {
           closeModal();
-          renderChatroomScreen(root);
+          syncRoom({ type: "manual" });
         };
         document.getElementById("menu-open-post").onclick = () => {
           closeModal();
           if (post) navigate("detail", { postId: post.post_id });
         };
         document.getElementById("menu-close-sheet").onclick = closeModal;
+        document.getElementById("menu-delete-chat").onclick = () => openDeleteChatModal(roomId);
       });
     }
 
@@ -3333,7 +3552,7 @@
         document.getElementById("cancel-logout").onclick = closeModal;
         document.getElementById("confirm-logout").onclick = () => {
           closeModal();
-          closeActiveSocket();
+          resetChatUpdates();
           state.currentUser = null;
           state.authTab = "login";
           state.authInlineError = "";
@@ -3645,8 +3864,8 @@
         if (!USE_MOCK) {
           try {
             const fresh = await api.getUser(state.currentUser.user_id);
-            state.currentUser = fresh;
-            saveSessionUser(fresh);
+            state.currentUser = { ...fresh, chat_session: state.currentUser.chat_session };
+            saveSessionUser(state.currentUser);
           } catch {
             // If DB was reset or user no longer exists, clear stale session
             state.currentUser = null;
@@ -3662,10 +3881,12 @@
         state.screen = "auth";
       }
       renderApp();
-    });
-
-    window.addEventListener("beforeunload", () => {
-      closeActiveSocket();
+      pollChatUpdates();
+      setInterval(pollChatUpdates, 4000);
+      window.addEventListener("focus", () => {
+        lastChatSync = 0;
+        pollChatUpdates();
+      });
     });
   </script>
 </body>
