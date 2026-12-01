@@ -2730,7 +2730,7 @@
               <h2 class="text-[19px] font-bold text-ink leading-[27.55px]">상품 상세</h2>
             </div>
             ${
-              isSeller
+              isSeller || state.currentUser?.is_admin
                 ? `
               <button
                 type="button"
