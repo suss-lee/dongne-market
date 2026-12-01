@@ -1495,8 +1495,8 @@
       closeModal();
       syncOpenChat = null;
       updateChatList = null;
-      if (state.screen !== nextScreen) {
-        state.prevScreen = state.screen;
+     if (nextScreen === "create") {
+        state.draftPost = loadPostDraft();
       }
       if (params.postId !== undefined) state.activePostId = params.postId;
       if (params.chatroomId !== undefined) state.activeChatroomId = params.chatroomId;
@@ -3223,8 +3223,13 @@
           </div>
 
           <!-- Yellow Safety Banner -->
-          <div class="flex-none h-[32px] px-5 bg-warn-bg text-warn-text text-[11px] flex items-center">
-            선입금·외부 링크를 요구하면 신고해 주세요.
+          <div class="flex-none min-h-[34px] px-4 py-1 bg-warn-bg text-warn-text text-[11px] flex items-center justify-between gap-2">
+            <span>선입금·외부 링크를 요구하면 신고해 주세요.</span>
+            <button
+              type="button"
+              id="chat-banner-report-btn"
+              class="flex-none px-2 py-0.5 rounded-[6px] bg-white/85 hover:bg-white text-danger text-[11px] font-bold border border-danger/20 transition-colors"
+            >신고하기</button>
           </div>
 
           <!-- Scrollable Chat Messages + Reservation Card -->
@@ -3288,8 +3293,16 @@
       const reservationSlot = view.querySelector("#chat-reservation-slot");
       const subtitle = view.querySelector("#chat-ws-subtitle");
       const postStatus = view.querySelector("#chat-post-status");
-      let reservationBusy = false;
-      let roomRequest = 0;
+      const reserveBtn = view.querySelector("#open-reserve-modal-btn");
+      const updateReserveButton = () => {
+        const isCompleted = post?.status === "거래완료";
+        reserveBtn.disabled = isCompleted;
+        reserveBtn.textContent = isCompleted ? "거래완료" : "예약하기";
+        reserveBtn.className = isCompleted
+          ? "flex-none h-[34px] px-3 rounded-[9px] border border-border bg-surface-muted text-[12px] font-bold text-muted cursor-not-allowed"
+          : "flex-none h-[34px] px-3 rounded-[9px] border border-input-border bg-white text-[12px] font-bold text-ink hover:border-primary hover:text-primary transition-colors";
+      };
+      updateReserveButton();
 
       const syncRoom = async (event = { type: "refresh" }) => {
         if (!view.isConnected) return;
@@ -3321,6 +3334,7 @@
           postStatus.textContent = post?.status || "판매중";
           postStatus.classList.toggle("text-reserved-text", post?.status === "예약중");
           postStatus.classList.toggle("text-primary", post?.status !== "예약중");
+          updateReserveButton();
           if ((messagesChanged && nearBottom) || reservationChanged) scrollToBottom();
           if (!document.hidden) markChatRead(roomId, messages);
         } catch (error) {
@@ -3393,6 +3407,10 @@
 
       // Open Reservation Bottom Sheet Modal
       document.getElementById("open-reserve-modal-btn").addEventListener("click", () => {
+      if (post?.status === "거래완료") {
+          showToast("이미 거래가 완료된 상품은 예약할 수 없어요.", "error");
+          return;
+        }
         const defaultDate = new Date();
         const yyyy = defaultDate.getFullYear();
         const mm = String(defaultDate.getMonth() + 1).padStart(2, "0");
@@ -3467,12 +3485,64 @@
         };
       });
 
+      // Report Modal (배너 & 더보기 메뉴 공용)
+      const openReportModal = () => {
+        const reasons = [
+          "선입금·계좌이체를 요구해요",
+          "외부 링크·피싱 사이트로 유도해요",
+          "욕설·비매너 행위를 해요",
+          "사기 의심 또는 허위 매물이에요",
+        ];
+        openModal(`
+          <div class="w-full max-w-[390px] bg-white rounded-t-[20px] p-5 flex flex-col gap-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-[17px] font-bold text-ink">${escapeHtml(partnerName)}님 신고하기</h3>
+              <button type="button" id="close-report-modal" class="text-muted p-1 text-[16px]">✕</button>
+            </div>
+            <div class="flex flex-col gap-2">
+              <span class="text-[12px] font-bold text-muted">신고 사유 선택</span>
+              ${reasons
+                .map(
+                  (reason, idx) => `
+                <label class="flex items-center gap-2.5 p-3 rounded-[12px] border border-border bg-surface-muted/40 cursor-pointer hover:border-danger/40">
+                  <input type="radio" name="report-reason" value="${escapeHtml(reason)}" ${idx === 0 ? "checked" : ""} class="accent-[#D9383A]" />
+                  <span class="text-[13px] text-ink">${escapeHtml(reason)}</span>
+                </label>
+              `
+                )
+                .join("")}
+            </div>
+            <textarea
+              id="report-detail-input"
+              maxlength="300"
+              placeholder="상세 내용을 적어주세요 (선택)"
+              class="w-full h-[76px] p-3 rounded-[12px] border border-input-border text-[13px] text-ink resize-none focus:outline-none focus:border-danger"
+            ></textarea>
+            <div class="grid grid-cols-2 gap-2.5">
+              <button type="button" id="cancel-report-btn" class="h-[48px] rounded-[12px] bg-surface-muted text-[14px] font-bold text-muted">취소</button>
+              <button type="button" id="submit-report-btn" class="h-[48px] rounded-[12px] bg-danger hover:bg-danger-hover text-[14px] font-bold text-white">신고 접수</button>
+            </div>
+          </div>
+        `);
+
+        document.getElementById("close-report-modal").onclick = closeModal;
+        document.getElementById("cancel-report-btn").onclick = closeModal;
+        document.getElementById("submit-report-btn").onclick = () => {
+          const picked = document.querySelector('input[name="report-reason"]:checked')?.value || reasons[0];
+          closeModal();
+          showToast(`'${picked}' 사유로 신고가 접수되었어요.`);
+        };
+      };
+
+      document.getElementById("chat-banner-report-btn")?.addEventListener("click", openReportModal);
+
       // Chat More Menu
       document.getElementById("chat-menu-btn").addEventListener("click", () => {
         openModal(`
           <div class="w-full max-w-[390px] bg-white rounded-t-[20px] p-4 flex flex-col gap-2 shadow-2xl">
             <button type="button" id="menu-refresh-chat" class="w-full h-[46px] rounded-[12px] text-[14px] font-medium text-ink hover:bg-surface-muted">대화·약속 새로고침</button>
             <button type="button" id="menu-open-post" class="w-full h-[46px] rounded-[12px] text-[14px] font-medium text-ink hover:bg-surface-muted">상품 상세 보기</button>
+            <button type="button" id="menu-report-user" class="w-full h-[46px] rounded-[12px] text-[14px] font-bold text-danger hover:bg-danger-soft">상대방 신고하기</button>
             <button type="button" id="menu-delete-chat" class="w-full h-[46px] rounded-[12px] text-[14px] font-bold text-danger hover:bg-danger-soft">채팅방 삭제</button>
             <button type="button" id="menu-close-sheet" class="w-full h-[46px] rounded-[12px] text-[14px] font-bold text-muted bg-surface-muted">닫기</button>
           </div>
@@ -3485,6 +3555,7 @@
           closeModal();
           if (post) navigate("detail", { postId: post.post_id });
         };
+        document.getElementById("menu-report-user").onclick = openReportModal;
         document.getElementById("menu-close-sheet").onclick = closeModal;
         document.getElementById("menu-delete-chat").onclick = () => openDeleteChatModal(roomId);
       });

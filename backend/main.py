@@ -701,6 +701,17 @@ async def create_reservation_endpoint(req: ReservationCreateRequest):
 
 
 def create_reservation(req: ReservationCreateRequest):
+    post_res = (
+        supabase.table("product_post")
+        .select("post_id, status")
+        .eq("post_id", req.post_id)
+        .execute()
+    )
+    if not post_res.data:
+        raise HTTPException(status_code=404, detail="게시글을 찾을 수 없습니다.")
+    if post_res.data[0]["status"] == "거래완료":
+        raise HTTPException(status_code=400, detail="이미 거래가 완료된 상품은 예약할 수 없습니다.")
+
     payload = {
         "post_id": req.post_id,
         "user_id": req.user_id,
