@@ -26,6 +26,19 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 CHAT_SESSION_SECRET = os.getenv("CHAT_SESSION_SECRET") or secrets.token_hex(32)
 KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY", "").strip()
 KAKAO_JS_KEY = os.getenv("KAKAO_JS_KEY", "").strip()
+def normalize_phone(phone: str) -> str:
+    return "".join(ch for ch in (phone or "") if ch.isdigit())
+
+
+ADMIN_PHONES = {
+    normalize_phone(p)
+    for p in os.getenv("ADMIN_PHONE", "").split(",")
+    if normalize_phone(p)
+}
+
+
+def is_admin_phone(phone_num: str) -> bool:
+    return bool(ADMIN_PHONES) and normalize_phone(phone_num) in ADMIN_PHONES
 logger = logging.getLogger(__name__)
 
 if not SUPABASE_URL or not SUPABASE_KEY:
@@ -138,6 +151,7 @@ def get_user_profile(user_id: int) -> dict:
         "neighborhood_name": neighborhood_name,
         "region_info": region_info,
         "is_verified": is_verified,
+        "is_admin": is_admin_phone(user["phone_num"]),
     }
 
 
@@ -617,7 +631,11 @@ def update_post_status(post_id: int, req: PostStatusUpdateRequest):
     return {"message": "상태 변경 완료", "post": res.data[0]}
 
 @app.delete("/api/posts/{post_id}", tags=["게시글"])
-def delete_post(post_id: int, user_id: int = Query(...)):
+def delete_post(
+    post_id: int,
+    user_id: int = Query(...),
+    authorization: str = Header(default=""),
+):
     res = (
         supabase.table("product_post")
         .select("post_id, user_id")
@@ -627,8 +645,16 @@ def delete_post(post_id: int, user_id: int = Query(...)):
     if not res.data:
         raise HTTPException(status_code=404, detail="게시글을 찾을 수 없습니다.")
 
-    if res.data[0]["user_id"] != user_id:
-        raise HTTPException(status_code=403, detail="본인이 작성한 게시글만 삭제할 수 있습니다.")
+    is_owner = res.data[0]["user_id"] == user_id
+    if not is_owner:
+        token = authorization.removeprefix("Bearer ").strip()
+        auth_user_id = chat_session_user(token) if token else None
+        auth_profile = get_user_profile(auth_user_id) if auth_user_id else {}
+        if not auth_profile.get("is_admin"):
+            raise HTTPException(
+                status_code=403,
+                detail="본인이 작성한 게시글 또는 관리자만 삭제할 수 있습니다.",
+            )
 
     supabase.table("product_post").delete().eq("post_id", post_id).execute()
     return {"message": "게시글 삭제 완료", "post_id": post_id}

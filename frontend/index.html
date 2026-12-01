@@ -772,10 +772,11 @@
       },
 
       // 9-1. DELETE /api/posts/{post_id}?user_id={user_id}
-      async deletePost(post_id, user_id) {
+      async deletePost(post_id, user_id, chatSession = "") {
         if (!USE_MOCK) {
           return apiFetch(`/api/posts/${post_id}?user_id=${encodeURIComponent(user_id)}`, {
             method: "DELETE",
+            headers: { Authorization: `Bearer ${chatSession || ""}` },
           });
         }
         loadMockChats();
@@ -1369,7 +1370,7 @@
         btn.disabled = true;
         btn.textContent = "삭제 중...";
         try {
-          await api.deletePost(post.post_id, state.currentUser.user_id);
+          await api.deletePost(post.post_id, state.currentUser.user_id, state.currentUser.chat_session);
           closeModal();
           showToast("게시글이 삭제되었어요.");
           if (typeof onDeleted === "function") onDeleted();
@@ -2735,7 +2736,7 @@
                 type="button"
                 id="detail-header-delete-btn"
                 class="h-[32px] px-3 rounded-[9px] bg-danger-soft text-danger border border-danger/20 hover:bg-danger hover:text-white text-[12px] font-bold transition-colors"
-              >삭제</button>
+              >${state.currentUser?.is_admin && post.user_id !== state.currentUser?.user_id ? "관리자 삭제" : "삭제"}</button>
             `
                 : ""
             }
